@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snaprepo"
+version = "1.0.0"
+description = "Local, content-addressed, crash-safe directory snapshot repository with live disk migration"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "snaprepo contributors" }]
+keywords = ["snapshot", "backup", "deduplication", "content-addressable", "sqlite"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Archiving :: Backup",
+]
+# Pure standard library: no third-party runtime dependencies.
+dependencies = []
+
+[project.scripts]
+snaprepo = "snaprepo.cli:main"
+
+[tool.setuptools]
+packages = ["snaprepo"]
