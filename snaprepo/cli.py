@@ -73,6 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("migrate-run", help="copy until the new disk is caught up")
     s.add_argument("repo")
+    s.add_argument("--evict-budget", type=int, metavar="BYTES",
+                   help="after each wave, release old-disk space until its "
+                        "object occupancy is at most this many bytes")
+
+    s = sub.add_parser("migrate-evict",
+                       help="release old-disk space already verified on the new disk")
+    s.add_argument("repo")
+    s.add_argument("--budget", type=int, metavar="BYTES",
+                   help="stop once old-disk object occupancy is at most BYTES")
 
     s = sub.add_parser("migrate-status", help="show migration progress")
     s.add_argument("repo")
@@ -141,7 +150,11 @@ def main(argv=None) -> int:
         elif args.cmd == "migrate-sync":
             _print({"wave": repo.migration().sync_once()})
         elif args.cmd == "migrate-run":
-            _print({"migration": repo.migration().run()})
+            _print({"migration": repo.migration().run(
+                evict_budget=args.evict_budget)})
+        elif args.cmd == "migrate-evict":
+            _print({"eviction": repo.migration().evict(
+                budget_bytes=args.budget)})
         elif args.cmd == "migrate-status":
             _print({"migration": repo.migration().status()})
         elif args.cmd == "migrate-switch":

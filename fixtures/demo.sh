@@ -41,8 +41,20 @@ line "4. verify everything, delete a version, reclaim space"
 
 line "5. begin disk migration and copy payload to 'disk2'"
 "${SR[@]}" migrate-begin repo "$WORK/disk2"
-"${SR[@]}" migrate-run repo
+# Copy while driving the old disk down to a small capacity budget.
+"${SR[@]}" migrate-run repo --evict-budget 65536
 "${SR[@]}" migrate-status repo
+old_bytes="$(python3 -I -c "import os,sys
+total=0
+root=os.path.join(sys.argv[1],'objects')
+for dp,_,fs in os.walk(root):
+    total += sum(os.path.getsize(os.path.join(dp,f)) for f in fs)
+print(total)" "$WORK/disk1")"
+echo "old-disk payload bytes after budget evict: ${old_bytes} (<= 65536 budget)"
+test "$old_bytes" -le 65536 && echo "old-disk occupancy respects the budget"
+# Versions still restore while both disks are present and migration is paused.
+"${SR[@]}" restore repo latest paused-restore
+diff -r project paused-restore && echo "restore works while migration is paused"
 
 line "6. cut over (zero payload I/O), then operate from the same path"
 "${SR[@]}" migrate-switch repo

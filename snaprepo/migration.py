@@ -5,17 +5,27 @@ Workflow
 1. ``begin(new_data_dir)`` initializes an empty object store on the new
    volume and records the migration in the *old* authoritative database.
 2. ``sync_once()`` / ``run()`` incrementally copy and verify payload
-   objects.  Already-verified objects are reused after a restart (no
-   re-copy, no full re-read -- only existence/size is checked).  Saves,
-   restores, deletes and GC keep working throughout, with writes landing
-   on the old store and later waves picking up new objects.
-3. ``switch()`` performs one final catch-up, enforces the health gate
+   objects (data blocks *and* manifests).  Already-verified objects are
+   reused after a restart (no re-copy, no full re-read -- only
+   existence/size is checked).  Saves, restores, deletes and GC keep
+   working throughout, with writes landing on the old store (or reusing
+   a healthy new-disk copy when the old disk is full) and later waves
+   picking up new objects.
+3. ``evict(budget_bytes)`` releases old-disk space *before* the whole
+   migration finishes.  Only objects with a freshly re-verified copy on
+   the new disk are removed, and every removal is recorded in its own
+   durable transaction, so a ``SIGKILL`` at any moment leaves a state a
+   reopened repository can resume from.  Eviction takes the exclusive
+   lock, so an in-progress restore always keeps the payload it reads.
+4. ``switch()`` performs one final catch-up, enforces the health gate
    (every retained version must have a readable copy somewhere), copies
    the SQLite database and atomically repoints the root symlink at the
    new data directory.  No payload is read or written during switch.
 
 A process killed at any point leaves the migration row on disk; opening
-the repository again and calling ``sync_once``/``switch`` simply resumes.
+the repository again and calling ``sync_once`` / ``evict`` / ``switch``
+simply resumes.  Confirmed saves and deletions stay effective because
+their payload was persisted before their database transaction committed.
 """
 
 from __future__ import annotations
@@ -88,97 +98,124 @@ class Migration:
             meta = self._meta(conn)
             if not meta:
                 raise MigrationNotRunningError("no migration in progress")
+            if meta.get("state") == "switched":
+                return {"copied": 0, "reused_verified": 0, "failed": 0,
+                        "bytes_copied": 0, "manifests_copied": 0}
             new_store = ObjectStore.open(meta["new_data_dir"], meta["new_store_id"])
+            old_store = self.repo.store
 
-            # Register every object the current store must contain.
+            # Register every object the current database must contain.
+            # Data blocks come from ``chunks`` ...
             conn.execute(
-                "INSERT OR IGNORE INTO migration_chunks(digest, size, copied, verified) "
-                "SELECT digest, size, 0, 0 FROM chunks"
+                "INSERT OR IGNORE INTO migration_chunks(digest, size, copied, "
+                "verified, evicted) SELECT digest, size, 0, 0, 0 FROM chunks"
             )
+            # ... and manifests are tracked in the same table.
+            manifest_digests = {
+                r["digest"]
+                for r in conn.execute(
+                    "SELECT DISTINCT manifest_digest AS digest "
+                    "FROM versions WHERE deleted = 0"
+                )
+            }
+            for digest in manifest_digests:
+                if conn.execute(
+                    "SELECT 1 FROM migration_chunks WHERE digest = ?", (digest,)
+                ).fetchone():
+                    continue
+                size = old_store.size(digest)
+                if size is None:
+                    size = new_store.size(digest) or 0
+                conn.execute(
+                    "INSERT OR IGNORE INTO migration_chunks(digest, size, copied, "
+                    "verified, evicted) VALUES(?, ?, 0, 0, 0)",
+                    (digest, size),
+                )
             conn.commit()
 
-            copied, reused, failed, bytes_copied = 0, 0, 0, 0
+            copied, reused, failed, bytes_copied, manifests_copied = 0, 0, 0, 0, 0
             pending = conn.execute(
-                "SELECT digest, size, copied FROM migration_chunks"
+                "SELECT digest, size, copied, evicted FROM migration_chunks"
             ).fetchall()
             for row in pending:
                 digest, size = row["digest"], row["size"]
-                if row["copied"]:
-                    # Already verified in an earlier wave / before a restart.
-                    # Trust it only while the object still exists on the new
-                    # disk with the expected length; otherwise re-copy it.
-                    if new_store.has(digest) and new_store.size(digest) == size:
-                        reused += 1
-                        continue
-                    conn.execute(
-                        "UPDATE migration_chunks SET copied = 0, verified = 0 "
-                        "WHERE digest = ?",
-                        (digest,),
-                    )
-                # Restart fast path: an object verified earlier and still
-                # present with the right length on the new disk is trusted.
-                if new_store.has(digest) and new_store.size(digest) == size:
-                    conn.execute(
-                        "UPDATE migration_chunks SET copied = 1, verified = 1 "
-                        "WHERE digest = ?",
-                        (digest,),
-                    )
-                    reused += 1
-                    continue
-                if not self.repo.store.verify_object(digest):
-                    failed += 1
-                    continue
-                path = _object_file(self.repo.store.root, digest)
-                with open(path, "rb") as src:
-                    new_store.put_stream(src)
-                if not new_store.verify_object(digest):
-                    failed += 1
-                    continue
-                conn.execute(
-                    "UPDATE migration_chunks SET copied = 1, verified = 1, "
-                    "size = ? WHERE digest = ?",
-                    (size, digest),
+                outcome = self._copy_one(
+                    conn, digest, size, old_store, new_store
                 )
-                copied += 1
-                bytes_copied += size
-
-            # Manifests are objects too but are not tracked in ``chunks``.
-            manifest_copied, manifest_failed = self._copy_manifests(conn, new_store)
+                if outcome == "copied":
+                    copied += 1
+                    bytes_copied += size
+                    if digest in manifest_digests:
+                        manifests_copied += 1
+                elif outcome == "reused":
+                    reused += 1
+                else:
+                    failed += 1
             conn.commit()
             return {
                 "copied": copied,
                 "reused_verified": reused,
-                "failed": failed + manifest_failed,
+                "failed": failed,
                 "bytes_copied": bytes_copied,
-                "manifests_copied": manifest_copied,
+                "manifests_copied": manifests_copied,
             }
         finally:
             conn.close()
 
-    def _copy_manifests(self, conn, new_store: ObjectStore) -> tuple[int, int]:
-        copied = failed = 0
-        rows = conn.execute(
-            "SELECT DISTINCT manifest_digest FROM versions WHERE deleted = 0"
-        ).fetchall()
-        for row in rows:
-            digest = row["manifest_digest"]
-            if new_store.has(digest):
-                continue
-            if not self.repo.store.verify_object(digest):
-                failed += 1
-                continue
-            with open(_object_file(self.repo.store.root, digest), "rb") as src:
-                new_store.put_stream(src)
-            if new_store.verify_object(digest):
-                copied += 1
-            else:
-                failed += 1
-        return copied, failed
+    def _copy_one(self, conn, digest: str, size: int,
+                  old_store: ObjectStore, new_store: ObjectStore) -> str:
+        """Ensure a verified copy of ``digest`` exists on the new disk.
 
-    def run(self, idle_rounds: int = 2, max_rounds: int = 1000) -> dict:
-        """Run copy waves until nothing new is found for ``idle_rounds`` rounds."""
+        Returns ``"copied"`` (bytes moved this wave), ``"reused"`` (a
+        verified copy was already there) or ``"failed"`` (no healthy
+        source is available anywhere).
+        """
+        # Fast path for every object already verified on the new disk,
+        # including objects whose old-disk copy was evicted.  Trust it only
+        # while the object still exists with the expected length; a missing
+        # or truncated new-disk file forces a fresh copy from the old disk.
+        if new_store.has(digest) and new_store.size(digest) == size:
+            conn.execute(
+                "UPDATE migration_chunks SET copied = 1, verified = 1 "
+                "WHERE digest = ?",
+                (digest,),
+            )
+            if not old_store.has(digest):
+                # The old copy was removed (eviction, possibly interrupted by
+                # a kill before the bookkeeping commit): reconcile the flag.
+                conn.execute(
+                    "UPDATE migration_chunks SET evicted = 1 WHERE digest = ?",
+                    (digest,),
+                )
+            return "reused"
+
+        # The new disk needs the bytes; the old disk must still serve them.
+        if not old_store.verify_object(digest):
+            return "failed"
+        path = _object_file(old_store.root, digest)
+        with open(path, "rb") as src:
+            new_store.put_stream(src)
+        if not new_store.verify_object(digest):
+            return "failed"
+        conn.execute(
+            "UPDATE migration_chunks SET copied = 1, verified = 1, "
+            "size = ? WHERE digest = ?",
+            (size, digest),
+        )
+        return "copied"
+
+    def run(self, idle_rounds: int = 2, max_rounds: int = 1000,
+            evict_budget: int | None = None) -> dict:
+        """Run copy waves until nothing new is found for ``idle_rounds`` rounds.
+
+        When ``evict_budget`` is given, each round is followed by an
+        eviction pass that drives old-disk occupancy down to that byte
+        budget as copies become verified -- the "copy and make room as we
+        go" mode used while the old disk is nearly full.
+        """
         totals = {"copied": 0, "reused_verified": 0, "failed": 0,
-                  "bytes_copied": 0, "manifests_copied": 0, "rounds": 0}
+                  "bytes_copied": 0, "manifests_copied": 0, "rounds": 0,
+                  "evicted": 0, "bytes_evicted": 0}
         idle = 0
         while idle < idle_rounds and totals["rounds"] < max_rounds:
             wave = self.sync_once()
@@ -186,8 +223,111 @@ class Migration:
             for key in ("copied", "reused_verified", "failed",
                         "bytes_copied", "manifests_copied"):
                 totals[key] += wave[key]
-            idle = idle + 1 if wave["copied"] == 0 and wave["manifests_copied"] == 0 else 0
+            if evict_budget is not None:
+                eviction = self.evict(evict_budget)
+                totals["evicted"] += eviction["evicted"]
+                totals["bytes_evicted"] += eviction["bytes_freed"]
+            moved = wave["copied"] or wave["manifests_copied"]
+            idle = idle + 1 if moved == 0 else 0
         return totals
+
+    # ------------------------------------------------------------------ evict
+    def evict(self, budget_bytes: int | None = None,
+              after_old_unlink=None, after_evict_commit=None) -> dict:
+        """Release old-disk space taken by objects safely copied to the new disk.
+
+        An object is removed from the old store only when the new store
+        still holds it with the expected length *and* a full content
+        verification succeeds.  Each removal is followed by its own
+        database commit, so a forced kill never loses the knowledge that
+        the old copy is gone; reopening and calling ``evict`` (or
+        ``sync_once``) reconciles and continues.
+
+        ``budget_bytes`` optionally stops the pass once the old store's
+        live occupancy is at or below the budget.  The exclusive lock
+        makes eviction wait for every in-progress restore to finish, so
+        payload a restore is reading can never be removed underneath it.
+        """
+        with exclusive_lock(self.repo.data_dir):
+            return self._evict_locked(
+                budget_bytes, after_old_unlink, after_evict_commit
+            )
+
+    def _evict_locked(self, budget_bytes, after_old_unlink,
+                      after_evict_commit) -> dict:
+        conn = self.repo._connect()
+        try:
+            meta = self._meta(conn)
+            if not meta:
+                raise MigrationNotRunningError("no migration in progress")
+            if meta.get("state") == "switched":
+                return {"evicted": 0, "bytes_freed": 0, "skipped": 0,
+                        "old_store_bytes": self.repo.store.reclaimed_space(),
+                        "budget_bytes": budget_bytes, "already_switched": True}
+            new_store = ObjectStore.open(meta["new_data_dir"], meta["new_store_id"])
+            old_store = self.repo.store
+
+            evicted_count = 0
+            bytes_freed = 0
+            skipped = 0
+            old_bytes = old_store.reclaimed_space()
+            rows = conn.execute(
+                "SELECT digest, size FROM migration_chunks "
+                "WHERE copied = 1 AND verified = 1 AND evicted = 0 "
+                "ORDER BY digest"
+            ).fetchall()
+            for row in rows:
+                digest, size = row["digest"], row["size"]
+                if budget_bytes is not None and old_bytes <= budget_bytes:
+                    break
+
+                if not old_store.has(digest):
+                    # A previous pass unlinked the object but was killed
+                    # before committing the flag: just reconcile the state.
+                    conn.execute(
+                        "UPDATE migration_chunks SET evicted = 1 WHERE digest = ?",
+                        (digest,),
+                    )
+                    conn.commit()
+                    if after_evict_commit is not None:
+                        after_evict_commit(digest)
+                    evicted_count += 1
+                    continue
+
+                # Re-verify the new-disk copy right before removing the old
+                # one; the exclusive lock keeps readers away from the old
+                # store while the new copy remains readable throughout.
+                if (not new_store.has(digest)
+                        or new_store.size(digest) != size
+                        or not new_store.verify_object(digest)):
+                    skipped += 1
+                    continue
+
+                actual_size = old_store.size(digest) or size
+                if old_store.delete(digest):
+                    bytes_freed += actual_size
+                    old_bytes -= actual_size
+                if after_old_unlink is not None:
+                    after_old_unlink(digest)
+                # Record the removal durably before touching anything else.
+                conn.execute(
+                    "UPDATE migration_chunks SET evicted = 1 WHERE digest = ?",
+                    (digest,),
+                )
+                conn.commit()
+                if after_evict_commit is not None:
+                    after_evict_commit(digest)
+                evicted_count += 1
+
+            return {
+                "evicted": evicted_count,
+                "bytes_freed": bytes_freed,
+                "skipped": skipped,
+                "old_store_bytes": old_store.reclaimed_space(),
+                "budget_bytes": budget_bytes,
+            }
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------ status
     def status(self) -> dict:
@@ -202,17 +342,21 @@ class Migration:
             copied = conn.execute(
                 "SELECT COUNT(*) AS n FROM migration_chunks WHERE copied = 1"
             ).fetchone()["n"]
+            evicted_row = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes "
+                "FROM migration_chunks WHERE evicted = 1"
+            ).fetchone()
             affected = self._affected_versions(conn)
             return {
                 "running": True,
                 "state": meta.get("state", "copying"),
                 "old_data_dir": self.repo.data_dir,
                 "new_data_dir": meta["new_data_dir"],
-                "objects_total": total + conn.execute(
-                    "SELECT COUNT(DISTINCT manifest_digest) AS n "
-                    "FROM versions WHERE deleted = 0"
-                ).fetchone()["n"],
+                "objects_total": total,
                 "objects_copied": copied,
+                "objects_evicted": evicted_row["n"],
+                "bytes_evicted": evicted_row["bytes"],
+                "old_store_bytes": self.repo.store.reclaimed_space(),
                 "affected_versions": affected,
             }
         finally:

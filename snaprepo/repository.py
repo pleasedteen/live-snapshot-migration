@@ -17,6 +17,7 @@ blocks that actually changed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -67,7 +68,8 @@ CREATE TABLE IF NOT EXISTS migration_chunks (
     digest TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
     copied INTEGER NOT NULL DEFAULT 0,
-    verified INTEGER NOT NULL DEFAULT 0
+    verified INTEGER NOT NULL DEFAULT 0,
+    evicted INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS migration_meta (
     key TEXT PRIMARY KEY,
@@ -111,6 +113,7 @@ def create(root: str, data_dir: Optional[str] = None) -> "SnapshotRepository":
     conn = sqlite3.connect(db_path)
     try:
         conn.executescript(_SCHEMA)
+        _upgrade_schema(conn)
         conn.execute("INSERT INTO meta(key, value) VALUES('store_id', ?)", (store_id,))
         conn.execute("INSERT INTO meta(key, value) VALUES('format_version', ?)",
                      (str(FORMAT_VERSION),))
@@ -158,6 +161,15 @@ def _atomic_write_json(path: str, payload: dict) -> None:
         raise
 
 
+def _upgrade_schema(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after format 1 to databases created earlier."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(migration_chunks)")}
+    if "evicted" not in cols:
+        conn.execute(
+            "ALTER TABLE migration_chunks ADD COLUMN evicted INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 class SnapshotRepository:
     def __init__(self, root: str, data_dir: str, store: ObjectStore):
         self.root = root                      # path users pass in (may be a symlink)
@@ -172,6 +184,7 @@ class SnapshotRepository:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
+        _upgrade_schema(conn)
         return conn
 
     # ------------------------------------------------------------------ saves
@@ -185,6 +198,14 @@ class SnapshotRepository:
             used_chunks: dict[str, int] = {}
             num_files = 0
             total_size = 0
+            conn = self._connect()
+            try:
+                # When a migration is in progress the new volume may already
+                # hold a verified copy of content that the full old disk can
+                # no longer accept; such blocks are reused without any write.
+                new_store = self._migration_new_store(conn)
+            finally:
+                conn.close()
             for rel in sorted(_walk_relpaths(source_dir)):
                 abs_path = os.path.join(source_dir, rel)
                 posix_path = rel.replace(os.sep, "/")
@@ -209,7 +230,7 @@ class SnapshotRepository:
                         block = fh.read(CHUNK_SIZE)
                         if not block:
                             break
-                        digest = self.store.put(block)
+                        digest = self._put_block(block, new_store)
                         entry["chunks"].append({"h": digest, "size": len(block)})
                         entry["size"] += len(block)
                         used_chunks[digest] = len(block)
@@ -224,7 +245,7 @@ class SnapshotRepository:
                 "dirs": dirs,
             }
             manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
-            manifest_digest = self.store.put(manifest_bytes)
+            manifest_digest = self._put_block(manifest_bytes, new_store)
 
             conn = self._connect()
             try:
@@ -258,6 +279,36 @@ class SnapshotRepository:
             finally:
                 conn.close()
             return self.get_version(version_id)
+
+    def _put_block(self, data: bytes, new_store: Optional[ObjectStore]) -> str:
+        """Persist one content block, reusing a healthy migration copy.
+
+        Order of preference:
+
+        1. The current (old) store already has it -- nothing is written.
+        2. During a migration the new store already holds a verified copy --
+           reuse it directly; nothing is written to the filling old disk.
+        3. Otherwise write to the current store as usual.  When a migration
+           target exists the same bytes are mirrored there as well, so the
+           object is immediately available for eviction from the old disk.
+        """
+        digest = hashlib.sha256(data).hexdigest()
+        if self.store.has(digest):
+            return digest
+        if new_store is not None:
+            size = new_store.size(digest)
+            if size is not None and size == len(data) and new_store.verify_object(digest):
+                return digest
+        self.store.put(data, expected_digest=digest)
+        if new_store is not None and not new_store.has(digest):
+            try:
+                new_store.put(data, expected_digest=digest)
+            except OSError:
+                # The new disk may be momentarily unavailable or full; the
+                # authoritative copy is already durable on the old store and
+                # a later migration wave will copy this object.
+                pass
+        return digest
 
     # --------------------------------------------------------------- versions
     def get_version(self, version_id: int) -> dict:
@@ -561,11 +612,23 @@ class SnapshotRepository:
                 ):
                     live.add(r["digest"])
 
-                freed_old = self._sweep_store(self.store, live, conn, track=True)
+                freed_old = self._sweep_store(self.store, live, conn)
                 new_store = self._migration_new_store(conn)
                 freed_new = 0
                 if new_store is not None:
-                    freed_new = self._sweep_store(new_store, live, conn, track=False)
+                    freed_new = self._sweep_store(new_store, live, conn)
+                # Drop migration bookkeeping for objects no live version uses,
+                # including rows whose old-disk copy was already evicted.
+                if live:
+                    placeholders = ",".join("?" for _ in live)
+                    conn.execute(
+                        f"DELETE FROM migration_chunks WHERE digest NOT IN "
+                        f"({placeholders})",
+                        tuple(live),
+                    )
+                else:
+                    conn.execute("DELETE FROM migration_chunks")
+                conn.commit()
                 return {
                     "freed_bytes": freed_old + freed_new,
                     "freed_on_current_store": freed_old,
@@ -575,7 +638,7 @@ class SnapshotRepository:
             finally:
                 conn.close()
 
-    def _sweep_store(self, store: ObjectStore, live: set, conn, track: bool) -> int:
+    def _sweep_store(self, store: ObjectStore, live: set, conn) -> int:
         freed = 0
         for digest in list(store.all_objects()):
             if digest in live:
@@ -583,9 +646,6 @@ class SnapshotRepository:
             size = store.size(digest) or 0
             if store.delete(digest):
                 freed += size
-            if track:
-                conn.execute("DELETE FROM migration_chunks WHERE digest = ?",
-                             (digest,))
         return freed
 
     # ------------------------------------------------------------------- fsck

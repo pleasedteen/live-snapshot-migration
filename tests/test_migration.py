@@ -46,12 +46,16 @@ class TestMigration(unittest.TestCase):
         self.assertTrue(status["running"])
         self.assertEqual(status["affected_versions"], [])
 
-        # Save one more version *during* migration; a further wave catches it.
+        # Save one more version *during* migration. New blocks are mirrored
+        # straight onto the new disk, so the catch-up wave finds them already
+        # verified and reuses them instead of re-copying.
         d = self.area.sub("src-late")
         make_tree(d, {"late.bin": os.urandom(70_000)})
         late_id = self.repo.save(d, label="late")["id"]
         wave = mig.sync_once()
-        self.assertGreaterEqual(wave["copied"], 1)
+        self.assertGreaterEqual(
+            wave["copied"] + wave["reused_verified"], 1)
+        self.assertEqual(wave["failed"], 0)
 
         reset_counters(self.repo)
         result = mig.switch()

@@ -22,6 +22,7 @@ from tests import (  # noqa: E402
     test_corruption,
     test_crash,
     test_edge_cases,
+    test_eviction,
     test_migration,
     test_normal,
 )
@@ -31,7 +32,8 @@ def build_suite():
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for module in (test_normal, test_corruption, test_edge_cases,
-                   test_concurrency, test_migration, test_crash):
+                   test_concurrency, test_migration, test_eviction,
+                   test_crash):
         suite.addTests(loader.loadTestsFromModule(module))
     return suite
 

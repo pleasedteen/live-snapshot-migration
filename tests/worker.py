@@ -62,7 +62,29 @@ def main():
 
     elif cmd == "migrate-run":
         repo = args[1]
-        _emit({"ok": True, "run": open_repo(repo).migration().run()})
+        budget = int(args[2]) if len(args) > 2 else None
+        _emit({"ok": True, "run": open_repo(repo).migration().run(
+            evict_budget=budget)})
+
+    elif cmd == "migrate-evict":
+        repo = args[1]
+        kill_at = args[2] if len(args) > 2 else ""
+        budget = int(args[3]) if len(args) > 3 else None
+
+        def _kill_after_unlink(digest):
+            if kill_at == "after_old_unlink":
+                os._exit(9)
+
+        def _kill_after_commit(digest):
+            if kill_at == "after_evict_commit":
+                os._exit(9)
+
+        result = open_repo(repo).migration().evict(
+            budget_bytes=budget,
+            after_old_unlink=_kill_after_unlink,
+            after_evict_commit=_kill_after_commit,
+        )
+        _emit({"ok": True, "eviction": result})
 
     elif cmd == "migrate-switch":
         repo = args[1]
