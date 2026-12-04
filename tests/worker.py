@@ -44,6 +44,9 @@ def main():
 
     elif cmd == "restore":
         repo, version, target = args[1], args[2], args[3]
+        # Hook configuration (pause/kill markers) arrives via the
+        # environment set by the calling test; snaprepo._testhooks reads
+        # it directly, so opening the repo is enough to arm the hooks.
         ver = open_repo(repo).restore(version, target)
         _emit({"ok": True, "version": ver["id"]})
 
@@ -58,6 +61,8 @@ def main():
 
     elif cmd == "migrate-sync":
         repo = args[1]
+        # _testhooks honors SNAPREPO_HOOK_* from the environment, so a
+        # wave spawned with markers pauses/dies at a controlled copy point.
         _emit({"ok": True, "wave": open_repo(repo).migration().sync_once()})
 
     elif cmd == "migrate-run":

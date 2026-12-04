@@ -1,12 +1,18 @@
 """Process-level repository locks built on POSIX advisory fcntl locks.
 
-Two modes are used:
+Two independent locks are used:
 
-* **shared lock** -- taken by saves and restores.  Many of them may run at
-  the same time.  Every restore keeps the shared lock for its whole
-  duration, so the garbage collector cannot remove payload it is reading.
-* **exclusive lock** -- taken by GC, migration switch and destructive
-  repairs.  It waits for every save/restore to finish.
+* **repo.lock** -- a shared lock taken by saves, deletes and migration
+  copy waves.  Many of them may run at the same time.  Restores only hold
+  it briefly while registering their session; afterwards their payload is
+  protected by per-session restore pins (see ``repository.restore``), so
+  other operations -- including GC -- keep running while payload is being
+  read.
+* **gc.lock** -- an exclusive lock taken by GC and the migration cut-over.
+  Saves also take it in shared mode, so a GC can never sweep an object
+  that a concurrent save has just made durable but not yet referenced from
+  the database.  Restores do not take it: their pins are what keep their
+  payload live.
 """
 
 from __future__ import annotations
@@ -19,9 +25,9 @@ from .errors import LockError
 
 
 class RepoLock:
-    def __init__(self, repo_dir: str):
+    def __init__(self, repo_dir: str, name: str = "repo.lock"):
         os.makedirs(os.path.join(repo_dir, "locks"), exist_ok=True)
-        self._path = os.path.join(repo_dir, "locks", "repo.lock")
+        self._path = os.path.join(repo_dir, "locks", name)
         self._fh = None
 
     def acquire_shared(self) -> None:
@@ -53,7 +59,7 @@ class RepoLock:
 
 @contextmanager
 def shared_lock(repo_dir: str):
-    lock = RepoLock(repo_dir)
+    lock = RepoLock(repo_dir, "repo.lock")
     lock.acquire_shared()
     try:
         yield
@@ -63,7 +69,35 @@ def shared_lock(repo_dir: str):
 
 @contextmanager
 def exclusive_lock(repo_dir: str):
-    lock = RepoLock(repo_dir)
+    """Exclusive side of repo.lock.
+
+    Retained as a low-level primitive; the built-in operations now use
+    the finer-grained :func:`gc_exclusive_lock` so restores can keep
+    reading payload while GC runs.
+    """
+    lock = RepoLock(repo_dir, "repo.lock")
+    lock.acquire_exclusive()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def gc_shared_lock(repo_dir: str):
+    """Shared side of gc.lock: saves coexist with each other, block GC."""
+    lock = RepoLock(repo_dir, "gc.lock")
+    lock.acquire_shared()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def gc_exclusive_lock(repo_dir: str):
+    """Exclusive side of gc.lock: GC/cut-over wait for in-flight saves."""
+    lock = RepoLock(repo_dir, "gc.lock")
     lock.acquire_exclusive()
     try:
         yield

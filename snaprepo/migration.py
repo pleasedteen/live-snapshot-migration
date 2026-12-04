@@ -27,9 +27,10 @@ import time
 import uuid
 
 from .errors import MigrationBlockedError, MigrationNotRunningError
-from .locking import exclusive_lock, shared_lock
+from .locking import gc_exclusive_lock, shared_lock
 from .objectstore import ObjectStore
 from .repository import REPO_FILE, _atomic_write_json
+from ._testhooks import hook as _test_hook
 
 
 class Migration:
@@ -39,7 +40,7 @@ class Migration:
     # ------------------------------------------------------------------- begin
     def begin(self, new_data_dir: str) -> dict:
         new_data_dir = os.path.abspath(new_data_dir)
-        with exclusive_lock(self.repo.data_dir):
+        with gc_exclusive_lock(self.repo.data_dir):
             conn = self.repo._connect()
             try:
                 existing = conn.execute(
@@ -95,6 +96,14 @@ class Migration:
                 "INSERT OR IGNORE INTO migration_chunks(digest, size, copied, verified) "
                 "SELECT digest, size, 0, 0 FROM chunks"
             )
+            # Drop tracking rows for objects that disappeared since the
+            # previous wave (deleted version + GC).  They can never be
+            # copied again and must not linger as permanent failures.
+            conn.execute(
+                "DELETE FROM migration_chunks WHERE digest NOT IN "
+                "(SELECT digest FROM chunks) AND digest NOT IN "
+                "(SELECT DISTINCT manifest_digest FROM versions WHERE deleted = 0)"
+            )
             conn.commit()
 
             copied, reused, failed, bytes_copied = 0, 0, 0, 0
@@ -128,6 +137,9 @@ class Migration:
                 if not self.repo.store.verify_object(digest):
                     failed += 1
                     continue
+                # Test hook: pause/kill a copy wave right at the payload
+                # read of a specific object (see snaprepo._testhooks).
+                _test_hook("migrate_copy_object", digest)
                 path = _object_file(self.repo.store.root, digest)
                 with open(path, "rb") as src:
                     new_store.put_stream(src)
@@ -167,6 +179,7 @@ class Migration:
             if not self.repo.store.verify_object(digest):
                 failed += 1
                 continue
+            _test_hook("migrate_copy_manifest", digest)
             with open(_object_file(self.repo.store.root, digest), "rb") as src:
                 new_store.put_stream(src)
             if new_store.verify_object(digest):
@@ -242,7 +255,9 @@ class Migration:
         The two optional callbacks are hooks used by the crash-restart
         tests to kill the process at precisely defined moments.
         """
-        with exclusive_lock(self.repo.data_dir):
+        # Exclusive gc.lock waits for in-flight saves (and other GC runs)
+        # but not for restores, whose session pins keep their payload live.
+        with gc_exclusive_lock(self.repo.data_dir):
             conn = self.repo._connect()
             try:
                 meta = self._meta(conn)

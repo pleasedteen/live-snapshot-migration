@@ -31,8 +31,13 @@ from .errors import (
     RepoNotFoundError,
     VersionNotFoundError,
 )
-from .locking import exclusive_lock, shared_lock
+from .locking import (
+    gc_exclusive_lock,
+    gc_shared_lock,
+    shared_lock,
+)
 from .objectstore import CHUNK_SIZE, ObjectStore
+from ._testhooks import hook as _test_hook
 
 REPO_FILE = "snaprepo.json"
 DB_NAME = "db.sqlite3"
@@ -80,6 +85,12 @@ CREATE TABLE IF NOT EXISTS restore_sessions (
     staging_path TEXT NOT NULL,
     lock_path TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS restore_pins (
+    session_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (session_id, digest)
+);
+CREATE INDEX IF NOT EXISTS idx_restore_pins_digest ON restore_pins(digest);
 """
 
 
@@ -180,7 +191,7 @@ class SnapshotRepository:
         source_dir = os.path.abspath(source_dir)
         if not os.path.isdir(source_dir):
             raise NotADirectoryError(source_dir)
-        with shared_lock(self.data_dir):
+        with shared_lock(self.data_dir), gc_shared_lock(self.data_dir):
             files, symlinks, dirs = [], [], []
             used_chunks: dict[str, int] = {}
             num_files = 0
@@ -300,9 +311,16 @@ class SnapshotRepository:
         return [_version_row_to_dict(row) for row in rows]
 
     def delete_version(self, ref) -> dict:
-        """Mark a version deleted and drop its chunk references atomically."""
+        """Mark a version deleted and drop its chunk references atomically.
+
+        Deletion is serialized against other writers by SQLite itself and
+        takes only the shared repository lock: it may run while a restore
+        of the same version is still reading payload.  The restore's
+        session pins keep every object it needs until it finishes; new
+        requests observe the deleted flag immediately.
+        """
         version_id = self.resolve_version(ref)
-        with exclusive_lock(self.data_dir):
+        with shared_lock(self.data_dir):
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -345,6 +363,14 @@ class SnapshotRepository:
         is corrupt the staging tree is discarded and ``target_dir`` is left
         completely untouched; a :class:`CorruptionError` names every
         affected file.
+
+        Concurrency model: the repository lock is held only long enough to
+        register the restore session and pin every object (chunks and
+        manifest) the version needs.  The long payload-reading phase runs
+        without it, so deletes and GC proceed concurrently; GC never
+        removes a pinned object.  If the version is deleted mid-restore,
+        new requests see it as gone at once while this restore still
+        verifies and publishes its complete, pinned payload.
         """
         version_id = self.resolve_version(ref)
         target_dir = os.path.abspath(target_dir)
@@ -389,44 +415,57 @@ class SnapshotRepository:
                 lock_fh = open(lock_path, "a+")
                 import fcntl
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                # Pin every object this restore will read.  Pins are the
+                # only thing protecting this payload once the repository
+                # lock is released, including against a concurrent delete
+                # of the very version being restored.
+                pinned = {row["manifest_digest"]}
+                for entry in manifest["files"]:
+                    for chunk in entry["chunks"]:
+                        pinned.add(chunk["h"])
                 conn.execute(
                     "INSERT INTO restore_sessions(id, started_at, version_id, "
                     "staging_path, lock_path) VALUES(?, ?, ?, ?, ?)",
                     (session_id, time.time(), version_id, staging, lock_path),
                 )
+                conn.executemany(
+                    "INSERT OR IGNORE INTO restore_pins(session_id, digest) "
+                    "VALUES(?, ?)",
+                    [(session_id, digest) for digest in pinned],
+                )
                 conn.commit()
-
-                bad_files: list[str] = []
-                try:
-                    for d in manifest["dirs"]:
-                        os.makedirs(os.path.join(staging, d), exist_ok=True)
-                    for link in manifest["symlinks"]:
-                        link_path = os.path.join(staging, link["path"])
-                        os.makedirs(os.path.dirname(link_path), exist_ok=True)
-                        os.symlink(link["target"], link_path)
-                    for entry in manifest["files"]:
-                        out_path = os.path.join(staging, entry["path"])
-                        os.makedirs(os.path.dirname(out_path), exist_ok=True)
-                        try:
-                            self._stage_file(conn, entry, out_path)
-                            os.chmod(out_path, entry["mode"])
-                        except (IOError, OSError) as exc:
-                            bad_files.append(f"{entry['path']} ({exc})")
-                finally:
-                    pass
-
-                if bad_files:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    if backup is not None and not os.path.lexists(target_dir):
-                        os.rename(backup, target_dir)
-                    self._finish_session(session_id, lock_path, lock_fh)
-                    raise CorruptionError(
-                        f"version {version_id} has {len(bad_files)} corrupt file(s); "
-                        f"target {target_dir} was not modified",
-                        affected=[b.split(" (")[0] for b in bad_files],
-                    )
             finally:
                 conn.close()
+
+        bad_files: list[str] = []
+        try:
+            # Payload reads happen lock-free; concurrent saves, deletes and
+            # GC run normally but cannot remove any pinned object.
+            for d in manifest["dirs"]:
+                os.makedirs(os.path.join(staging, d), exist_ok=True)
+            for link in manifest["symlinks"]:
+                link_path = os.path.join(staging, link["path"])
+                os.makedirs(os.path.dirname(link_path), exist_ok=True)
+                os.symlink(link["target"], link_path)
+            for entry in manifest["files"]:
+                out_path = os.path.join(staging, entry["path"])
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                try:
+                    self._stage_file(entry, out_path)
+                    os.chmod(out_path, entry["mode"])
+                except (IOError, OSError) as exc:
+                    bad_files.append(f"{entry['path']} ({exc})")
+
+            if bad_files:
+                shutil.rmtree(staging, ignore_errors=True)
+                if backup is not None and not os.path.lexists(target_dir):
+                    os.rename(backup, target_dir)
+                raise CorruptionError(
+                    f"version {version_id} has {len(bad_files)} corrupt file(s); "
+                    f"target {target_dir} was not modified",
+                    affected=[b.split(" (")[0] for b in bad_files],
+                )
 
             # Staging is complete and verified: publish atomically.  Both
             # staging and target live under the same parent directory, so
@@ -434,20 +473,28 @@ class SnapshotRepository:
             os.rename(staging, target_dir)
             if backup is not None:
                 shutil.rmtree(backup, ignore_errors=True)
-            self._finish_session(session_id, lock_path, lock_fh)
             return self.get_version(version_id)
+        finally:
+            # Release the session and its pins even on failure.  A hard
+            # kill skips this; reopen reconciles dead sessions instead.
+            self._finish_session(session_id, lock_path, lock_fh)
 
-    def _stage_file(self, conn, entry: dict, out_path: str) -> None:
+    def _stage_file(self, entry: dict, out_path: str) -> None:
         with open(out_path, "wb") as out:
             for chunk in entry["chunks"]:
-                out.write(self._read_chunk(conn, chunk["h"], chunk["size"]))
+                _test_hook("restore_read_chunk", chunk["h"])
+                out.write(self._read_chunk(chunk["h"], chunk["size"]))
 
-    def _read_chunk(self, conn, digest: str, size: int) -> bytes:
+    def _read_chunk(self, digest: str, size: int) -> bytes:
         """Read a chunk, falling back to the migration target if damaged."""
         try:
             return self.store.read_verified(digest, size)
         except (IOError, OSError):
-            new_store = self._migration_new_store(conn)
+            conn = self._connect()
+            try:
+                new_store = self._migration_new_store(conn)
+            finally:
+                conn.close()
             if new_store is not None and new_store.has(digest):
                 return new_store.read_verified(digest, size)
             raise
@@ -497,7 +544,10 @@ class SnapshotRepository:
             lock_fh.close()
         conn = self._connect()
         try:
-            conn.execute("DELETE FROM restore_sessions WHERE id = ?", (session_id,))
+            conn.execute("DELETE FROM restore_pins WHERE session_id = ?",
+                         (session_id,))
+            conn.execute("DELETE FROM restore_sessions WHERE id = ?",
+                         (session_id,))
             conn.commit()
         finally:
             conn.close()
@@ -507,17 +557,28 @@ class SnapshotRepository:
             pass
 
     def _reconcile_staging(self) -> None:
-        """Remove staging trees left by processes that died mid-restore.
+        """Remove staging trees and pins left by processes that died mid-restore.
 
         A staged tree is only ever renamed onto the target as the final
         step, so any staging directory still present was never published
         and the target remains the user's original data.  A non-blocking
         flock tells stale sessions apart from restores running in another
-        process.
+        process.  A dead session's pins are dropped too, so payload that
+        lost its last reference becomes reclaimable by the next GC.
         """
         import fcntl
         conn = self._connect()
         try:
+            # Tolerate databases created before restore_pins existed.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS restore_pins ("
+                "session_id TEXT NOT NULL, digest TEXT NOT NULL, "
+                "PRIMARY KEY (session_id, digest))"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_restore_pins_digest "
+                "ON restore_pins(digest)"
+            )
             sessions = conn.execute("SELECT * FROM restore_sessions").fetchall()
             stale = []
             for sess in sessions:
@@ -540,6 +601,10 @@ class SnapshotRepository:
                     os.unlink(sess["lock_path"])
                 except FileNotFoundError:
                     pass
+                conn.execute(
+                    "DELETE FROM restore_pins WHERE session_id = ?",
+                    (sess["id"],),
+                )
                 conn.execute("DELETE FROM restore_sessions WHERE id = ?",
                              (sess["id"],))
             conn.commit()
@@ -548,8 +613,15 @@ class SnapshotRepository:
 
     # --------------------------------------------------------------------- gc
     def gc(self) -> dict:
-        """Reclaim payload objects that no live version references."""
-        with exclusive_lock(self.data_dir):
+        """Reclaim payload objects that no live version references.
+
+        GC runs concurrently with restores: an object pinned by an
+        in-flight restore session is treated as live even if its version
+        was deleted and its chunk rows removed.  The exclusive gc.lock
+        only waits for in-flight saves, so payload just made durable can
+        never be swept before its referencing transaction commits.
+        """
+        with gc_exclusive_lock(self.data_dir):
             conn = self._connect()
             try:
                 live = {
@@ -558,6 +630,11 @@ class SnapshotRepository:
                 }
                 for r in conn.execute(
                     "SELECT manifest_digest AS digest FROM versions WHERE deleted = 0"
+                ):
+                    live.add(r["digest"])
+                # Objects an in-flight restore is still reading.
+                for r in conn.execute(
+                    "SELECT DISTINCT digest FROM restore_pins"
                 ):
                     live.add(r["digest"])
 
