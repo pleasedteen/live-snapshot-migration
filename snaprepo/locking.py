@@ -7,6 +7,16 @@ Two modes are used:
   duration, so the garbage collector cannot remove payload it is reading.
 * **exclusive lock** -- taken by GC, migration switch and destructive
   repairs.  It waits for every save/restore to finish.
+
+Cut-over handover
+-----------------
+The stable ``root`` path is a symlink whose target changes when a disk
+migration switches volume.  A process that opened the repository before a
+switch may therefore sit blocked on the *old* lock file while the switch
+completes.  :func:`repo_operation_lock` re-resolves the symlink once the
+lock is held: if the authoritative directory moved while the process
+waited, the stale lock is dropped and the lock retried on the new
+directory, so no operation ever commits against an abandoned disk.
 """
 
 from __future__ import annotations
@@ -52,20 +62,39 @@ class RepoLock:
 
 
 @contextmanager
-def shared_lock(repo_dir: str):
-    lock = RepoLock(repo_dir)
-    lock.acquire_shared()
-    try:
-        yield
-    finally:
-        lock.release()
+def repo_operation_lock(repo, exclusive: bool):
+    """Lock a repository while following a cut-over symlink.
 
+    ``repo`` is a live :class:`~snaprepo.repository.SnapshotRepository`
+    whose ``root`` (the stable, symlinked path) always names the
+    repository even though ``data_dir`` may change underneath it.
 
-@contextmanager
-def exclusive_lock(repo_dir: str):
-    lock = RepoLock(repo_dir)
-    lock.acquire_exclusive()
-    try:
-        yield
-    finally:
-        lock.release()
+    The lock is taken on whatever data directory the symlink currently
+    points at.  Because the migration switch only repoints the symlink
+    while holding the exclusive lock of the old directory, matching the
+    post-acquisition symlink target against the directory whose lock is
+    held guarantees no switch completed during the wait.  If one did, the
+    handle is rebound to the new authoritative directory and the lock is
+    taken again there; a request that was queued on the old lock can
+    therefore never commit to the abandoned disk.
+    """
+    attempts = 0
+    while True:
+        attempts += 1
+        repo.rebind_if_taken_over()
+        lock = RepoLock(repo.data_dir)
+        if exclusive:
+            lock.acquire_exclusive()
+        else:
+            lock.acquire_shared()
+        try:
+            current = os.path.realpath(repo.root)
+            if current == os.path.realpath(repo.data_dir):
+                yield
+                return
+            # The symlink moved while blocked: this lock guards a disk
+            # that is no longer authoritative.  Drop it and retry.
+        finally:
+            lock.release()
+        if attempts > 16:  # pathological repeated switches; keep a hard bound
+            raise LockError("repository changed repeatedly while acquiring lock")

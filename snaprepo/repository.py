@@ -31,7 +31,7 @@ from .errors import (
     RepoNotFoundError,
     VersionNotFoundError,
 )
-from .locking import exclusive_lock, shared_lock
+from .locking import repo_operation_lock
 from .objectstore import CHUNK_SIZE, ObjectStore
 
 REPO_FILE = "snaprepo.json"
@@ -164,6 +164,29 @@ class SnapshotRepository:
         self.data_dir = data_dir              # resolved directory holding the data
         self.store = store                    # current (authoritative) object store
 
+    # ------------------------------------------------------- cut-over handover
+    def rebind_if_taken_over(self) -> bool:
+        """Follow the stable symlink and rebind if a switch moved the data.
+
+        Handles opened before a disk cut-over keep working through their
+        original ``root`` path: the moment they notice the symlink points
+        at another data directory they rebind onto it, so every query,
+        save, delete, restore and GC lands on the authoritative disk.
+        Returns True when the handle was rebound.
+        """
+        current = os.path.realpath(self.root)
+        if current == os.path.realpath(self.data_dir):
+            return False
+        with open(os.path.join(current, REPO_FILE), "r",
+                  encoding="utf-8") as fh:
+            repo_meta = json.load(fh)
+        self.data_dir = current
+        self.store = ObjectStore.open(current, repo_meta["store_id"])
+        # Cached migration-target store and database connections belong
+        # to the previous data directory and must not be reused.
+        self.__dict__.pop("_new_store_cache", None)
+        return True
+
     # ------------------------------------------------------------- connections
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(os.path.join(self.data_dir, DB_NAME), timeout=30.0)
@@ -180,7 +203,7 @@ class SnapshotRepository:
         source_dir = os.path.abspath(source_dir)
         if not os.path.isdir(source_dir):
             raise NotADirectoryError(source_dir)
-        with shared_lock(self.data_dir):
+        with repo_operation_lock(self, exclusive=False):
             files, symlinks, dirs = [], [], []
             used_chunks: dict[str, int] = {}
             num_files = 0
@@ -261,6 +284,7 @@ class SnapshotRepository:
 
     # --------------------------------------------------------------- versions
     def get_version(self, version_id: int) -> dict:
+        self.rebind_if_taken_over()
         conn = self._connect()
         try:
             row = conn.execute(
@@ -274,6 +298,7 @@ class SnapshotRepository:
 
     def resolve_version(self, ref) -> int:
         if isinstance(ref, str) and ref.lower() == "latest":
+            self.rebind_if_taken_over()
             conn = self._connect()
             try:
                 row = conn.execute(
@@ -287,6 +312,7 @@ class SnapshotRepository:
         return int(ref)
 
     def list_versions(self, include_deleted: bool = False) -> list[dict]:
+        self.rebind_if_taken_over()
         conn = self._connect()
         try:
             if include_deleted:
@@ -302,7 +328,7 @@ class SnapshotRepository:
     def delete_version(self, ref) -> dict:
         """Mark a version deleted and drop its chunk references atomically."""
         version_id = self.resolve_version(ref)
-        with exclusive_lock(self.data_dir):
+        with repo_operation_lock(self, exclusive=True):
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -348,7 +374,7 @@ class SnapshotRepository:
         """
         version_id = self.resolve_version(ref)
         target_dir = os.path.abspath(target_dir)
-        with shared_lock(self.data_dir):
+        with repo_operation_lock(self, exclusive=False):
             conn = self._connect()
             try:
                 row = conn.execute(
@@ -549,7 +575,7 @@ class SnapshotRepository:
     # --------------------------------------------------------------------- gc
     def gc(self) -> dict:
         """Reclaim payload objects that no live version references."""
-        with exclusive_lock(self.data_dir):
+        with repo_operation_lock(self, exclusive=True):
             conn = self._connect()
             try:
                 live = {
@@ -591,6 +617,7 @@ class SnapshotRepository:
     # ------------------------------------------------------------------- fsck
     def fsck(self) -> dict:
         """Verify every referenced object. Returns a structured report."""
+        self.rebind_if_taken_over()
         conn = self._connect()
         issues: list[str] = []
         try:

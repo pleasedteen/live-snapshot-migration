@@ -56,6 +56,36 @@ def main():
         open_repo(repo).delete_version(version)
         _emit({"ok": True})
 
+    elif cmd == "migrate-switch-gate":
+        # Drive a switch and block at a precise phase, holding whatever
+        # lock the switch holds there:
+        #   before_final_sync / before_symlink_swap / after_symlink_swap
+        # mode="exit" hard-kills the process at the phase (os._exit, so no
+        # finally/atexit runs); mode="continue" blocks until the test
+        # creates ``release_gate`` and then lets the switch finish.
+        repo, phase, gate, release_gate, mode = args[1:6]
+
+        def _gate(name):
+            if name != phase:
+                return
+            with open(gate, "w") as fh:
+                fh.write(name + "\n")
+            if mode == "exit":
+                os._exit(9)
+            import time as _time
+            deadline = _time.monotonic() + 60.0
+            while not os.path.exists(release_gate):
+                if _time.monotonic() > deadline:
+                    raise TimeoutError("release gate never appeared")
+                _time.sleep(0.02)
+
+        result = open_repo(repo).migration().switch(
+            before_final_sync=lambda: _gate("before_final_sync"),
+            before_symlink_swap=lambda: _gate("before_symlink_swap"),
+            after_symlink_swap=lambda: _gate("after_symlink_swap"),
+        )
+        _emit({"ok": True, "switch": result})
+
     elif cmd == "migrate-sync":
         repo = args[1]
         _emit({"ok": True, "wave": open_repo(repo).migration().sync_once()})

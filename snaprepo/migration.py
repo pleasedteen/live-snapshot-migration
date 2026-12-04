@@ -8,7 +8,8 @@ Workflow
    objects.  Already-verified objects are reused after a restart (no
    re-copy, no full re-read -- only existence/size is checked).  Saves,
    restores, deletes and GC keep working throughout, with writes landing
-   on the old store and later waves picking up new objects.
+   on the authoritative store (the one the stable symlink currently
+   points at) and later waves picking up new objects.
 3. ``switch()`` performs one final catch-up, enforces the health gate
    (every retained version must have a readable copy somewhere), copies
    the SQLite database and atomically repoints the root symlink at the
@@ -16,6 +17,11 @@ Workflow
 
 A process killed at any point leaves the migration row on disk; opening
 the repository again and calling ``sync_once``/``switch`` simply resumes.
+A process that holds an old handle, or is queued on the old lock when the
+switch happens, re-resolves the stable symlink and transparently rebinds
+onto the new authoritative directory, so no operation is ever committed
+to an abandoned disk and a late switch never overwrites confirmed
+post-cut-over changes.
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ import time
 import uuid
 
 from .errors import MigrationBlockedError, MigrationNotRunningError
-from .locking import exclusive_lock, shared_lock
+from .locking import repo_operation_lock
 from .objectstore import ObjectStore
 from .repository import REPO_FILE, _atomic_write_json
 
@@ -39,7 +45,7 @@ class Migration:
     # ------------------------------------------------------------------- begin
     def begin(self, new_data_dir: str) -> dict:
         new_data_dir = os.path.abspath(new_data_dir)
-        with exclusive_lock(self.repo.data_dir):
+        with repo_operation_lock(self.repo, exclusive=True):
             conn = self.repo._connect()
             try:
                 existing = conn.execute(
@@ -79,7 +85,7 @@ class Migration:
     # -------------------------------------------------------------------- sync
     def sync_once(self) -> dict:
         """Run one copy wave. Safe to call repeatedly, including after a kill."""
-        with shared_lock(self.repo.data_dir):
+        with repo_operation_lock(self.repo, exclusive=False):
             return self._sync_locked()
 
     def _sync_locked(self) -> dict:
@@ -191,6 +197,7 @@ class Migration:
 
     # ------------------------------------------------------------------ status
     def status(self) -> dict:
+        self.repo.rebind_if_taken_over()
         conn = self.repo._connect()
         try:
             meta = self._meta(conn)
@@ -236,20 +243,36 @@ class Migration:
         return damaged
 
     # ------------------------------------------------------------------ switch
-    def switch(self, before_final_sync=None, before_symlink_swap=None) -> dict:
+    def switch(self, before_final_sync=None, before_symlink_swap=None,
+               after_symlink_swap=None) -> dict:
         """Cut over to the new volume with zero payload read/write.
 
-        The two optional callbacks are hooks used by the crash-restart
-        tests to kill the process at precisely defined moments.
+        The optional callbacks are hooks used by the crash-restart and
+        handover tests to kill the process at precisely defined moments.
+
+        Contention safety: the lock is taken through the stable symlink.
+        A switch that arrives after another process already completed the
+        cut-over re-resolves the symlink while acquiring the lock, rebinds
+        onto the new authoritative directory and exits immediately, so the
+        late switch never overwrites changes confirmed on the new disk.
         """
-        with exclusive_lock(self.repo.data_dir):
+        with repo_operation_lock(self.repo, exclusive=True):
             conn = self.repo._connect()
             try:
                 meta = self._meta(conn)
                 if not meta:
                     raise MigrationNotRunningError("no migration in progress")
                 if meta.get("state") == "switched":
-                    return {"already_switched": True, "new_data_dir": meta["new_data_dir"]}
+                    # Either a previous attempt finished (possibly on the
+                    # old disk before the symlink swap) or this call lost a
+                    # switch race and was rebound onto the new disk.  Make
+                    # sure the stable path actually points at the new
+                    # directory, then report without touching any payload.
+                    self._ensure_symlink_at(meta["new_data_dir"])
+                    return {
+                        "already_switched": True,
+                        "new_data_dir": meta["new_data_dir"],
+                    }
                 new_data_dir = meta["new_data_dir"]
                 new_store_id = meta["new_store_id"]
             finally:
@@ -330,12 +353,39 @@ class Migration:
             # Update the live object in place; callers may also just reopen.
             self.repo.data_dir = new_data_dir
             self.repo.store = ObjectStore.open(new_data_dir, new_store_id)
+
+            if after_symlink_swap is not None:
+                after_symlink_swap()
+
             return {
                 "switched": True,
                 "new_data_dir": new_data_dir,
                 "final_wave": wave,
                 "payload_bytes_moved_during_switch": 0,
             }
+
+    def _ensure_symlink_at(self, new_data_dir: str) -> None:
+        """Repoint the stable symlink at ``new_data_dir`` if it does not yet.
+
+        A previous attempt may have marked the new-disk database as
+        ``switched`` and then died before the atomic symlink swap.  This
+        finishes that last, payload-free step without re-copying anything.
+        """
+        target = os.path.realpath(new_data_dir)
+        if os.path.realpath(self.repo.root) == target:
+            return
+        tmp_link = os.path.join(
+            os.path.dirname(self.repo.root) or ".",
+            ".link-" + uuid.uuid4().hex[:8],
+        )
+        os.symlink(new_data_dir, tmp_link)
+        os.replace(tmp_link, self.repo.root)
+        if os.path.realpath(self.repo.data_dir) != target:
+            self.repo.data_dir = target
+            with open(os.path.join(target, REPO_FILE), "r",
+                      encoding="utf-8") as fh:
+                repo_meta = json.load(fh)
+            self.repo.store = ObjectStore.open(target, repo_meta["store_id"])
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
